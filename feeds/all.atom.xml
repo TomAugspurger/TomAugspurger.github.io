@@ -1,4 +1,108 @@
-<?xml version="1.0" encoding="utf-8" standalone="yes"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Tom's Blog</title><link>https://tomaugspurger.net/</link><description>Recent content on Tom's Blog</description><generator>Hugo -- 0.147.0</generator><language>en-us</language><lastBuildDate>Sun, 27 Dec 2026 09:21:28 -0600</lastBuildDate><atom:link href="https://tomaugspurger.net/index.xml" rel="self" type="application/rss+xml"/><item><title>Books 2026</title><link>https://tomaugspurger.net/posts/books-2026/</link><pubDate>Sun, 27 Dec 2026 09:21:28 -0600</pubDate><guid>https://tomaugspurger.net/posts/books-2026/</guid><description>&lt;p>It&amp;rsquo;s time for another review for books I read this year (previously: &lt;a href="../books-2025">2025&lt;/a>, &lt;a href="../books-2024">2024&lt;/a>, &lt;a href="../books-2022">2022&lt;/a>).&lt;/p>
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>Tom's Blog</title><link>https://tomaugspurger.net/</link><description>Recent content on Tom's Blog</description><generator>Hugo -- 0.147.0</generator><language>en-us</language><lastBuildDate>Thu, 31 Dec 2026 14:00:00 -0600</lastBuildDate><atom:link href="https://tomaugspurger.net/index.xml" rel="self" type="application/rss+xml"/><item><title>Work 2026</title><link>https://tomaugspurger.net/posts/work-2026/</link><pubDate>Thu, 31 Dec 2026 14:00:00 -0600</pubDate><guid>https://tomaugspurger.net/posts/work-2026/</guid><description>&lt;p>As 2026 winds down, I wanted to (belatedly) share a bit about what I&amp;rsquo;ve been up to at Nvidia.&lt;/p>
+&lt;h2 id="cudf-polars">cudf-polars&lt;/h2>
+&lt;p>The majority of my time has been on accelerated data processing, And within that
+remit, I focused primarily on &lt;a href="https://docs.nvidia.com/cudf/latest/cudf_polars/">cudf-polars&lt;/a>. For those who are unaware, &lt;a href="https://docs.polars.io/">polars&lt;/a>
+is a dataframe library, and cudf-polars accelerates it by translating its
+intermediate representation (IR) to something that runs on one or more (Nvidia)
+GPUs.&lt;/p>
+&lt;p>As an aside, having a well-defined IR between the user-facing API and execution
+makes GPU acceleration &lt;em>much&lt;/em> cleaner to implement. I&amp;rsquo;m eager to try out
+something similar with &lt;a href="https://www.earthmover.io/blog/zax-preview/">Zax&lt;/a> once it&amp;rsquo;s available.&lt;/p></description><content:encoded><![CDATA[<p>As 2026 winds down, I wanted to (belatedly) share a bit about what I&rsquo;ve been up to at Nvidia.</p>
+<h2 id="cudf-polars">cudf-polars</h2>
+<p>The majority of my time has been on accelerated data processing, And within that
+remit, I focused primarily on <a href="https://docs.nvidia.com/cudf/latest/cudf_polars/">cudf-polars</a>. For those who are unaware, <a href="https://docs.polars.io/">polars</a>
+is a dataframe library, and cudf-polars accelerates it by translating its
+intermediate representation (IR) to something that runs on one or more (Nvidia)
+GPUs.</p>
+<p>As an aside, having a well-defined IR between the user-facing API and execution
+makes GPU acceleration <em>much</em> cleaner to implement. I&rsquo;m eager to try out
+something similar with <a href="https://www.earthmover.io/blog/zax-preview/">Zax</a> once it&rsquo;s available.</p>
+<h3 id="remote-io">Remote I/O</h3>
+<p>Earlier in the year, I spent a few weeks going through our I/O stack, with a
+focus on remote I/O for parquet sources. For our types of workloads, we mostly
+care about minimizing the time between a <code>.collect()</code> in Python and producing
+the output in-(host)-memory <code>polars.DataFrame</code>. We had a few general areas
+for improving our I/O:</p>
+<ol>
+<li>Starting the actual computation more quickly.</li>
+<li>Eliminating redundant reads.</li>
+<li>Overlapping I/O (reading bytes from storage) and compute (decoding the parquet
+bytes, doing the actual dataframe computations, etc.) better than we
+already do.</li>
+</ol>
+<p>Initial prototypes showed that both were issues. Better overlapping I/O and
+compute would require moving from a plain <code>pylibcudf.io.parquet.read_parquet</code>,
+which handles <em>both</em> I/O and decoding the bytes into a <code>Table</code>, to cudf&rsquo;s
+<a href="https://docs.nvidia.com/cudf/latest/pylibcudf/api_docs/io/experimental/#pylibcudf.io.experimental.HybridScanReader">hybrid scan</a>, which gives the user (us <code>cudf-polars</code> developers, in this case)
+much tighter control over when and how the actual I/O happens, without having
+to know every little detail of the parquet file format.</p>
+<p>That said, I did <em>finally</em> learn more details about the parquet file format, so
+that we could solve the two issues: getting to the computation
+quicker, and eliminating redundant reads (HTTP requests). This mostly involved
+lots of <a href="https://github.com/rapidsai/kvikio/issues/967">instrumenting code</a>
+and gathering nsys profiles.</p>
+<p>For example, here&rsquo;s a screenshot of a Perfetto visualization of all the HTTP
+requests made by kvikio from a cudf-polars <code>.collect()</code> call:</p>
+<p><img loading="lazy" src="https://github.com/user-attachments/assets/b54541fc-b269-4ef5-aa5f-ae130015f1e0"></p>
+<p>And here&rsquo;s a screenshot of an nsys profile showing similar things:</p>
+<p><img alt="nsys profile" loading="lazy" src="https://github.com/user-attachments/assets/5412b572-8f8b-49c3-8874-7d3b7a57455b"></p>
+<p>After staring at those outputs and other profiles long enough, we had a long list
+of issues to fix:</p>
+<ul>
+<li><a href="https://github.com/NVIDIA/cudf/issues/22668">https://github.com/NVIDIA/cudf/issues/22668</a>: Speculatively read the parquet footer</li>
+<li><a href="https://github.com/NVIDIA/cudf/issues/22665">https://github.com/NVIDIA/cudf/issues/22665</a>: Parallelize statistics collection</li>
+<li><a href="https://github.com/rapidsai/kvikio/pull/974">https://github.com/rapidsai/kvikio/pull/974</a>: Avoid redundant HTTP requests in kvikio</li>
+<li><a href="https://github.com/NVIDIA/cudf/issues/22740">https://github.com/NVIDIA/cudf/issues/22740</a>: Avoid redundant HTTP requests in libcudf</li>
+<li><a href="https://github.com/NVIDIA/cudf/issues/22753">https://github.com/NVIDIA/cudf/issues/22753</a>: Avoid redundant HTTP requests in cudf-polars</li>
+<li><a href="https://github.com/NVIDIA/cudf/issues/22667">https://github.com/NVIDIA/cudf/issues/22667</a>: Prefetch and reuse parquet metadata in cudf-polars</li>
+</ul>
+<p>Each of these is an example of something small or simple that ended up
+triggering some (unnecessary) I/O. For local files, that&rsquo;s not optimal, but
+maybe it&rsquo;s OK. But if each HTTP request takes ~10s-100s of milliseconds, that
+adds up; <em>especially</em> if it&rsquo;s on the critical path.</p>
+<p>The last one, in particular, was an easy goal to state (read the metadata for
+each file at most once per worker), but solving it required a partial redesign
+of cudf-polar&rsquo;s runtime.</p>
+<p>Fixing all those got our remote I/O to a spot where it&rsquo;s OK. But we didn&rsquo;t
+tackle the larger issues around tight control over when and how remote I/O
+occurs so that we get great overlapping of I/O and compute. We get some, since
+cudf-polars executes its subtasks in a thread pool. But we have the
+opportunity for much higher throughput, at lower CPU utilization, by adopting
+hybrid scan and some other methods for making the HTTP requests. My colleagues,
+like <a href="https://github.com/matt711">Matthew Murray</a> are leading that effort.</p>
+<h3 id="quent--observability">Quent / Observability</h3>
+<p>For a while, now, we&rsquo;ve wanted better observability into how cudf-polars is
+executing a query. But it was never quite the highest priority; <a href="https://developer.nvidia.com/nsight-systems">nsys</a> wasn&rsquo;t
+perfect for our use case, but it was good enough that we didn&rsquo;t want to
+implement our own telemetry toolchain (including metrics collectors, a UI,
+etc.) And we had some primitive telemetry (based on structlog) that gave us
+some additional information for debugging and optimizing cudf-polars.</p>
+<p>Earlier this year, a sister team at Nvidia released <a href="https://rapidsai.github.io/quent/tutorial/">Quent</a> that provided
+us with exactly what we needed. The two biggest things being:</p>
+<ol>
+<li>A library-defined event schema: we can exactly model how cudf-polars
+executes things, rather than relying on &ldquo;system&rdquo; concepts like
+processes, threads, devices, etc. Instead of just &ldquo;device memory usage&rdquo;,
+we have things like the specific memory resource used by cudf-polars,
+or cudf-polars (completely logical) memory reservation system.</li>
+<li><em>Context</em>: instead of just seeing that some <code>pylibcudf</code> kernel ran
+for some timespan, we know <em>why</em> that kernel ran: which cudf-polars
+<code>Operator</code> requested it? What were its inputs?</li>
+</ol>
+<p>We know <a href="https://quasiben.github.io/blog/ooc-shuffling-rapidsmpf/">our shuffling is fast</a>.
+But up until now it&rsquo;s been relatively hard to measure things like
+&ldquo;how much data did this specific <code>Join</code> operation move?&rdquo;</p>
+<p>This work was done towards the end of the year. I&rsquo;m eager to see how
+it&rsquo;ll be used once it&rsquo;s in the hands of other developers and users. But
+today, we have a pretty sweet setup where our nightly benchmarks are run
+with Quent and viewing the telemetry just requires clicking a URL:</p>
+<p><img alt="Quent UI" loading="lazy" src="https://github.com/user-attachments/assets/c8c173d4-c15a-4fb6-81a0-234cb6cc9020"></p>
+<h2 id="other-things">Other things</h2>
+<p>I didn&rsquo;t have much time for things other than cudf and some internal tooling
+projects. Sadly, I wasn&rsquo;t really involved in geospatial at all in 2026. We did
+release <a href="https://github.com/nvidia/cugeo">cuGeo</a>, though I wasn&rsquo;t able to help
+with the development. Hopefully in 2027!</p>
+]]></content:encoded></item><item><title>Books 2026</title><link>https://tomaugspurger.net/posts/books-2026/</link><pubDate>Sun, 27 Dec 2026 09:21:28 -0600</pubDate><guid>https://tomaugspurger.net/posts/books-2026/</guid><description>&lt;p>It&amp;rsquo;s time for another review for books I read this year (previously: &lt;a href="../books-2025">2025&lt;/a>, &lt;a href="../books-2024">2024&lt;/a>, &lt;a href="../books-2022">2022&lt;/a>).&lt;/p>
 &lt;h2 id="some-classics">Some Classics&lt;/h2>
 &lt;p>I&amp;rsquo;m catching up on some classics:&lt;/p>
 &lt;h3 id="the-odyssey-a-new-translation-by-emily-wilson">&lt;a href="https://app.thestorygraph.com/books/5021fb03-10e5-402a-8abf-a3dc3021f0b8">The Odyssey: A New Translation by Emily Wilson&lt;/a>&lt;/h3>
